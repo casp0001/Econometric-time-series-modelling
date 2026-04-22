@@ -1,0 +1,227 @@
+---
+title: "Predicting the number of daily Russian casualties in the war in Ukraine"
+author: "Petr Časar"
+date: "2026-01-01"
+output: pdf_document
+bibliography: ref.bib
+csl: apa.csl
+---
+# Introduction 
+
+This project is focused on predicting the average daily casualties incurred by
+the Russian army in their criminal invasion of Ukraine. I chose this topic after
+I realized that despite reading news about this conflict nearly every day, I do not
+have an evidence and data backed understanding of how the war is actually unfolding.
+
+# Theoretical background 
+
+Given the univariate nature of the data, the used model will come from the autoregressive 
+moving average family of models. Before a proper model for the purpose of forecasting can be chosen, several statistical tests will have to be used, for example for detecting stationarity and seasonality. With the final model being chosen based on a comparison of several model's information criteria and the Ljung-Box test. 
+
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(  fig.width  = 6,
+  fig.height = 4)
+```
+```{r, include=FALSE}
+suppressWarnings(suppressMessages({
+library(seastests)
+library(lubridate)
+library(rstudioapi)
+library(ggplot2)
+library(forecast)
+library(stargazer)
+library(tseries)
+library(dLagM)
+library(lmtest)  
+library(urca)
+library(dplyr)
+library(patchwork)
+}))
+
+setwd(dirname(getActiveDocumentContext()$path))
+#print(getwd()) 
+data <- read.csv("../data/russia_losses_personnel.csv")
+library(diffobj)
+
+# DATA PROCESSING ----
+data$loss <- 1
+data$loss[1:1402] <-diff(data$personnel)
+
+
+data$loss <- data$loss * -1
+data$loss[1403] <- data$personnel[1403]
+data$date <- ymd(data$date)
+data$month <- month(data$date)
+data$dayofmonth <- day(data$date)
+
+data$lossdiff <- 1
+data$lossdiff[1:1402] <-diff(data$loss)
+data$month <- factor(data$month)
+```
+
+# Data and Methodology
+
+## Data
+
+The dataset [@kaggle], is found on Kaggle. The data shows the cumulative losses of the Russian army during the war in Ukraine for each day of the war, staring on the second day of the war, February 25th 2022. With the dataset last being updated on December 28th 2025, there are 1403 observations. 
+
+```{r,echo=FALSE}
+ggplot(data, aes(x = day, y = personnel)) +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  ggtitle("Figure 1: Cumulative losses of Russian personnel") +
+  labs(x = "Number of days since the start of the war", y = "Cumulative losses") +
+  scale_x_continuous(
+    breaks = seq(0, 1400, by = 180)
+  )
+```
+
+Due to my goal being forecasts of daily losses the Russian army is incurring, the first step of data preprocessing was differencing the cumulative feature to obtain the data for daily losses. The data showing the daily losses, not the cumulative ones, was used in all the testing and modelling going forward.
+
+```{r,echo=FALSE}
+ggplot(data, aes(x = day, y = loss)) +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  ggtitle("Figure 2: Daily losses of Russian personnel") +
+  labs(x = "Number of days since the start of the war", y = "Losses per day") +
+  scale_x_continuous(
+    breaks = seq(0, 1400, by = 180)
+  )
+```
+
+## Methodology
+
+### Stationarity
+
+As can be seen from Figure 2, the time series is most likely non-stationary. To further investigate this I used the Autocorrelation function plot. 
+
+```{r,echo=FALSE}
+data.ACF <- with(acf(data$loss, plot = FALSE), data.frame(lag, acf))
+ggplot(data = data.ACF, aes(x = lag, y = acf)) +
+  geom_hline(aes(yintercept = 0)) +
+  geom_segment(aes(xend = lag, yend = 0), color = "#B10061") +
+  ggtitle("Figure 3: ACF of daily losses") +
+  labs(x = "Lag", y = "Autocorrelation") +
+  scale_y_continuous(limits = c(0, 1)) +
+  theme_bw()
+```
+
+Figure 3 lines up with the losses being non-stationary, but to ensure a high level of statistical correctness, I also used the Augmented Dickey-Fuller test (hereafter refered to as the ADF test). The null hypothesis of the ADF test is the absence of stationarity.  The result of the test was p-value $\approx$ 0.52. To deal with the non-stationarity I decided to run the Augmented Dickey-Fuller test on differenced daily losses. This lead to p-value $\approx$ 0.01, rejecting the null and assuming stationarity for the differenced daily losses. 
+
+```{r,echo=FALSE}
+knitr::opts_chunk$set()
+data.ACF <- with(acf(data$lossdiff, plot = FALSE), data.frame(lag, acf))
+p1 <-ggplot(data = data.ACF, aes(x = lag, y = acf)) +
+  geom_hline(aes(yintercept = 0)) +
+  geom_segment(aes(xend = lag, yend = 0), color = "#B10061") +
+  labs(x = "Lag", y = "Autocorrelation") +
+  scale_y_continuous(limits = c(-0.5, 1)) +
+  theme_bw()
+data.PACF <- with(pacf(data$lossdiff, plot = FALSE), data.frame(lag, acf))
+p2 <-ggplot(data = data.PACF, aes(x = lag, y = acf)) +
+  geom_hline(aes(yintercept = 0)) +
+  geom_segment(aes(xend = lag, yend = 0), color = "#B10061") +
+  labs(x = "Lag", y = "Partial autocorrelation") +
+  scale_y_continuous(limits = c(-0.5, 1)) +
+  theme_bw()
+(p1 + p2) + plot_annotation(
+  title = "Figure 4: ACF of difference in daily losses        Figure 5: PACF of difference in daily losses",
+  theme = theme(plot.title = element_text(size = 10))
+)
+ggplot(data, aes(x = day, y = lossdiff)) +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  ggtitle("Figure 6: Daily difference in losses of Russian personnel") +
+  labs(x = "Number of days since the start of the war", y = "Difference in losses per day") +
+  scale_x_continuous(
+    breaks = seq(0, 1400, by = 180)
+  )
+```
+\newpage
+
+### Seasonality 
+
+Due to the the way Figures 1, 2 and 6 look, I assumed no significant seasonality to be present. Figure 7 below shows the daily losses with winters indicated by blue and summers by orange lines.
+
+
+```{R,echo=FALSE}
+ggplot(data, aes(x = day, y = loss)) +
+  geom_line(color = "darkgreen", linewidth = 1) +
+  geom_vline(
+    xintercept = data$day[data$month == 12 & data$dayofmonth == 1],  
+    color = "blue", linetype = "dashed", linewidth = 0.6
+  ) +
+  geom_vline(
+    xintercept = data$day[data$month == 2 & data$dayofmonth == 28],  
+    color = "blue", linetype = "dashed", linewidth = 0.6  ) +
+  geom_vline(
+    xintercept = data$day[data$month == 9 & data$dayofmonth == 1],  
+    color = "orange", linetype = "dashed", linewidth = 0.6
+  ) +
+  geom_vline(
+    xintercept = data$day[data$month == 6 & data$dayofmonth == 1],  
+    color = "orange", linetype = "dashed", linewidth = 0.6
+  ) +
+    ggtitle("Figure 7: Daily losses of Russian personnel showing seasons") +
+  labs(x = "Number of days since the start of the war", y = "Losses per day") +
+  scale_x_continuous(
+    breaks = seq(0, 1400, by = 180)
+  )
+```
+
+Figure 6 also suggests a lack of seasonality, however to be certain of this ahead of the modelling section, I used the isSeasonal function from the seastests package. This function combines several several seasonality tests, namely the QS, Friedman, Kruskall-Wallis and Welch tests, and an F-test on seasonal dummies. All of these tests indicated a lack of seasonality.
+
+### Modelling 
+
+Due to a lack of seasonality and differencing being required to achieve stationarity, I chose to use an ARIMA model for the forecasting. I decided to try out models with several different combinations of hyperparameters and compare them amongst eachother. First, I used the auto.arima function, which suggested an ARIMA(5,1,2) model, then I created a simple gridsearch function which optimized for the lowest BIC and returned an ARIMA(3,1,4) and lastly I tried an ARIMA(4,1,4) due to the way that Figures 4 and 5 look. I also tested the residuals from all of these models for autocorrelation using the Ljung-Box test and for stationarity using the ADF test. The residuals of all models were stationary and lacked autocorrelation according to the tests. The BIC, AIC, AICc, and the p-value of the Ljung-Box test of all of these models are shown below in Table 1.   
+
+
+Table 1:
+
+| Model | BIC | AIC | AICc | p-value |
+|------|-----|-----|----|----|
+| ARIMA(5,1,2) | 18598.42 | 18556.45 | 18556.56 | 0.153 |
+| ARIMA(3,1,4) | 18591.09 | 18549.12 | 18549.20 | 0.484 |
+| ARIMA(4,1,4) | 18598.39 | 18551.18 | 18551.31 | 0.365 |
+
+
+Based on the values shown in Table 1, I chose to use the ARIMA(3,1,4) model that was found using grid search. Shown below in Table 2 are estimates and standard errors of the terms of the model.   
+
+Table 2:
+
+| Term | Std. Error | Estimate |
+|-----|-------|-----|
+| AR1 |	   0.199 |	-0.933*** |
+| AR2 |	   0.186 |	-0.807*** |
+| AR3 |	   0.204 |	-0.108 |
+| MA1 |	   0.195 |	 0.184 |
+| MA2 |	   0.085 |	 0.104 |
+| MA3 |	   0.163 |	-0.463** |
+| MA4 |	   0.155 |	-0.253 |
+
+
+
+### Forecasting
+
+The forecasting was done using the R forecast package. I chose a month long forecast, because for longer forecasts the prediction intervals had gotten so wide as to make any interpretation of the model practically worthless. The forecast can be seen below on Figure 8.
+
+```{R,echo=FALSE}
+arima314 <- forecast::Arima(data$loss,order=c(3,1,4))
+fc_orig <- forecast::forecast(arima314, h = 30)
+autoplot(fc_orig) +
+  coord_cartesian(
+    xlim = c(length(data$loss) - 100, length(data$loss) + 30)
+  ) +
+  labs(
+    title = "Figure 8: 30-Day Forecast using an ARIMA(3,1,4) model (Zoomed)",
+    x = "Number of days since the start of the war",
+    y = "Losses per day"
+  )
+```
+\newpage
+
+# Results and Discussion
+
+The data is showing a sharp increase in the recent observations with the largest influence on the forecast, suggesting increased volatility. The model captures the recent increase through the autocorrelation terms. The forecast predicts the average of the daily losses for the next 30 days to be around 1200, however the 95% prediction intervals are rather wide, spanning from around 600-1600, at the end of the forecast, where they're widest due to the increasing uncertainty inherent for ARIMA forecasts. The width of the prediction intervals means the actual values could vary substantially and the model should be interpreted cautiously. This uncertainty is caused largely by the recent spike in losses, however due to the nature of the data I felt it would be inappropriate to exclude and impute any outlier observations. 
+
+Forecasts like these can be useful, however the models have no way of predicting unforeseen events or structural changes in the underlying dynamics.
+
+# References
